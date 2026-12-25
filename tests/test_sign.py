@@ -73,6 +73,13 @@ class Providers(unittest.TestCase):
         u = urllib.parse.urlsplit(url)
         self.assertEqual((u.scheme, u.netloc, u.path), ("http", "minio.local:9000", "/bkt/k"))
 
+    def test_custom_endpoint_with_a_path_or_the_bucket_in_it(self):
+        for endpoint, path in (("https://p.example.co/storage/v1/s3/", "/storage/v1/s3/bkt/k"),
+                               ("https://h.example/v1/s3/bkt/", "/v1/s3/bkt/k"),
+                               ("https://h.example/my-bkt", "/my-bkt/bkt/k")):
+            url = self.st("custom", endpoint=endpoint).presign("GET", "k", now=T0)
+            self.assertEqual(urllib.parse.urlsplit(url).path, path, endpoint)
+
     def test_method_and_key_change_signature(self):
         st = self.st("r2", account_id="a")
         sigs = {query(st.presign(m, k, now=T0))["X-Amz-Signature"] for m in ("GET", "PUT") for k in ("a", "b")}

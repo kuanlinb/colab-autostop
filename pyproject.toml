@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colab-autostop"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Unattended Google Colab jobs that upload their results and release their own VM when done, stuck or over a time cap"
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,6 +25,9 @@ colab-autostop = "colab_autostop.cli:main"
 
 [tool.setuptools]
 packages = ["colab_autostop"]
+
+[tool.setuptools.dynamic]
+version = { attr = "colab_autostop.__version__" }
 
 [tool.setuptools.package-data]
 colab_autostop = ["box_guard.sh"]

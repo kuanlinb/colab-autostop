@@ -49,3 +49,6 @@ def run(cmd, timeout):
             p.kill()
             out = b""
         return Result(None, out.decode("utf-8", "replace") + f"\n[killed after {timeout:g} s]")
+    except BaseException:  # Ctrl-C reaches only this process; a child left running could still rent a VM
+        _kill_tree(p)
+        raise
