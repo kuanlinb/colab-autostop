@@ -88,8 +88,11 @@ class Storage:
         if self.provider == "custom":
             u = urllib.parse.urlsplit(self.endpoint)
             if u.scheme not in ("http", "https") or not u.netloc:
-                raise ValueError("custom provider needs an endpoint like https://host[:port]")
-            return u.scheme, u.netloc, f"/{self.bucket}/{key}", self.region or "us-east-1", "aws"
+                raise ValueError("custom provider needs an endpoint like https://host[:port][/path]")
+            base = u.path.rstrip("/")  # e.g. Supabase: https://host/storage/v1/s3
+            if base.endswith(f"/{self.bucket}"):  # the endpoint was given with the bucket in it
+                base = base[:-len(self.bucket) - 1]
+            return u.scheme, u.netloc, f"{base}/{self.bucket}/{key}", self.region or "us-east-1", "aws"
         raise ValueError(f"unknown provider {self.provider!r}; use one of {', '.join(PROVIDERS)}")
 
     def presign(self, method, key, expires=3600, now=None):
@@ -111,8 +114,11 @@ def setting(name, explicit=None, env=os.environ):
         return env[name]
     path = env.get(name + "_FILE")
     if path:
-        with open(os.path.expanduser(path), encoding="utf-8") as f:
-            return f.read().strip()
+        try:
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError as e:
+            raise ValueError(f"cannot read the file named by {name}_FILE: {path} ({e.strerror})")
     return ""
 
 

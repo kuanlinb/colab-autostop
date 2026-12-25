@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake timeout that never stops anything, like the real one when the probe is stuck inside the kernel.
+[ "$1" = -k ] && shift 2
+shift
+exec "$@"
