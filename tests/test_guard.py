@@ -213,6 +213,13 @@ class GuardStates(unittest.TestCase):
         self.assertIn("cpu busy off,", log)
         self.assertIn("cpu off, no progress", log)
 
+    def test_a_file_dated_in_the_future_does_not_keep_a_dead_job_alive(self):
+        ahead = os.path.join(self.out, "from_a_zip.txt")
+        self.write(ahead, "x")
+        os.utime(ahead, (time.time() + 86400,) * 2)
+        self.run_guard()
+        self.assertTrue(self.status().startswith("STUCK"), self.guard_log())
+
     def test_own_dir_and_ignored_paths_do_not_count_as_progress(self):
         # the guard writes its own log every poll (inside the watched tree), and Colab-like housekeeping
         # rewrites an ignored dir; neither may keep a dead job alive
@@ -522,7 +529,7 @@ class GuardStates(unittest.TestCase):
     # the guard itself ---------------------------------------------------
     def test_unusable_settings_are_refused_before_arming(self):
         bad = {"FALLBACK_WAIT_SEC": "600.0", "IDLE_SEC": "0", "CAP_SEC": "1h", "POLL_SEC": "0", "CPU_BUSY_PCT": "30%",
-               "DONE_FILE": self.root + "/done*", "DONE_LOG": "train.log", "WATCH": self.root + "//out",
+               "DONE_FILE": self.root + "/done*", "DONE_LOG": "train.log", "DONE_REGEX": "[", "WATCH": self.root + "//out",
                "IGNORE": self.root + "/x/../.config", "RESULTS": self.out + " out", "JOB_PID_FILE": "job.pid",
                "PROBE_TIMEOUT_SEC": "0", "PUT_STATUS_URL_FILE": "put_status.url", "DIR": self.root + "/box[1]"}
         p = self.run_guard(**{"AUTOSTOP_" + name: value for name, value in bad.items()})
@@ -718,7 +725,7 @@ class BoxSideEndToEnd(unittest.TestCase):
         os.makedirs(store)
         box = os.path.join(content, "autostop")
         a = argparse.Namespace(
-            box_dir=box, job_log=os.path.join(content, "job.log"), no_exit_done=False, done_file=[],
+            box_dir=box, job_log=os.path.join(content, "logs", "new", "job.log"), no_exit_done=False, done_file=[],
             results=[os.path.join(content, "out")], cap_min=5, url_grace_hours=1, watch=[content], ignore=[],
             idle_min=2, poll_sec=1, gpu_busy_pct=5, cpu_busy_pct="30", done_log=None, done_regex=None, fallback_wait_min=0,
             cwd=content, job="echo training; sleep 2; echo 0.91 > out/acc.txt; echo finished")

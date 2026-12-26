@@ -79,7 +79,7 @@ elif cmd == "exec":
     if (os.environ.get("FAKE_COLAB_ARMED") or "1") == "1":
         print("AUTOSTOP ARMED guard pid 11 job pid 12")
     else:
-        print("AUTOSTOP NOT ARMED; job not started.")
+        print("AUTOSTOP NOT ARMED; job not started. guard.log:\nunusable setting(s): DONE_REGEX=[AUTOSTOP ARMED[]")
 elif cmd == "stop":
     name = args[args.index("-s") + 1]
     if name in session():

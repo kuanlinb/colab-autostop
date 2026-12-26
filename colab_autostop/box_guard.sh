@@ -130,7 +130,7 @@ put() {  # put <file> <url>; gives up on a stalled transfer, not on a slow one
   local i code
   case $2 in none | '') say "no URL to upload $(basename "$1") to"; return 1 ;; esac
   for i in $(seq 1 "$RETRIES"); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --speed-limit 10000 --speed-time 300 --max-time 43200 \
+    code=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' --speed-limit 10000 --speed-time 300 --max-time 43200 \
            -T "$1" "$2")
     case $code in 2??) return 0 ;; esac
     say "upload of $(basename "$1") failed (http $code), try $i of $RETRIES"
@@ -299,8 +299,12 @@ ignored() {  # ignored <path> [<folder>]: the path is below an ignored one (coun
   return 1
 }
 scan() {  # scan <stamp> <path>: prints one changed file, if any
+  # A file dated in the future is newer than any stamp: it counts when it is written (its ctime), and once more when
+  # the clock reaches its date
+  local until=()
+  [ -e "$1.next" ] && until=(! -newer "$1.next")  # missing when the disk is full
   limit "$PROBE_SEC" find "$2" \( "${PRUNE[@]}" \) -prune \
-    -o -type f \( -newer "$1" -o -cnewer "$1" \) -print -quit 2>/dev/null
+    -o -type f \( -newer "$1" "${until[@]}" -o -cnewer "$1" \) -print -quit 2>/dev/null
 }
 scan_result() {  # the same for a result path or --done-log, where --ignore wins, also for the path a link leads to
   local real
@@ -362,6 +366,7 @@ paths IGNORE "$IGNORE"
 paths DONE_FILE "$DONE_FILES"
 path DONE_LOG "$DONE_LOG"
 want DONE_LOG "$DONE_LOG" '^(/|$)'
+grep -Eq -- "$DONE_REGEX" /dev/null 2> /dev/null; [ $? -lt 2 ] || bad="$bad DONE_REGEX=[$DONE_REGEX]"
 paths RESULTS "$RESULTS"
 want JOB_PID_FILE "$JOB_PID_FILE" '^/'
 want PUT_RESULTS_URL_FILE "$PUT_RESULTS" '^/'
