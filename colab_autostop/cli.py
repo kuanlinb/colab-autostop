@@ -85,6 +85,7 @@ RUN_JOB = """#!/usr/bin/env bash
 # written by colab-autostop launch: run the job, then leave its exit code as the done marker
 cd {cwd}
 export PYTHONUNBUFFERED=1  # Python output reaches the log (and counts as progress) as it is printed
+mkdir -p "$(dirname {log})"
 bash {d}/job_cmd.sh > {log} 2>&1
 code=$?
 echo $code > {d}/job.exit.tmp && mv -f {d}/job.exit.tmp {d}/job.exit || echo $code > {spare}  # disk full
@@ -459,8 +460,9 @@ def start_on_vm(a, colab, storage, key_prefix, abort, vm, confirm):
         confirm()
         r = colab("exec", "-s", a.session, "-f", starter, "--timeout", "60", timeout=a.cli_timeout)
     show(r.out.strip())
-    if ARMED_MARK not in r.out:
-        abort("the guard did not report armed, so the job was not started")
+    # The guard's log, which is printed when it failed, can quote the mark
+    if "AUTOSTOP NOT ARMED" in r.out or ARMED_MARK not in r.out:
+        abort("the guard did not report armed, so the job may not have started")
 
 
 # ---------------------------------------------------------------- fetch

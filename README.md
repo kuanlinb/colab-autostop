@@ -59,7 +59,7 @@ its own, and the first VM can be left without a guard.
 
 This cleanup needs the launcher to be alive. **The VM protects itself only from the moment the launcher prints
 `AUTOSTOP ARMED`**, which comes after all uploads. If your computer loses power or the launcher is killed before that,
-no guard is running: check `colab sessions`. Keep `--upload` files small and let the job download large inputs, so
+the VM may have no guard: check `colab sessions`. Keep `--upload` files small and let the job download large inputs, so
 that this window stays short.
 
 ### Live runs
@@ -93,10 +93,11 @@ vector and format rules.
 | `STUCK` | for `--idle-min` minutes (default 20) there was no progress: no file under the watched or result paths was written (ignored folders do not count), GPU utilization stayed below 5 %, and the job's own processes used less than 30 % of one CPU core | whatever exists so far, same archive |
 | `CAP` | `--cap-min` minutes (default 720) since the guard started, whatever the job is doing | whatever exists so far |
 
-**The cap limits the job, not the whole bill.** After any end state the VM stays up while the guard packs (at most 1
+**The cap ends the run, not the whole bill.** After any end state the VM stays up while the guard packs (at most 1
 hour) and uploads the results. An upload that stalls (under 10 kB/s for 5 minutes) is given up, but a slow one that
 keeps moving may take up to 12 hours per try, with 5 tries for each of the two files. The wait for a manual download
-(see below) and the retries of the release request come on top.
+(see below) and the retries of the release request come on top. The guard does not stop the job at the cap: it may run on
+until the VM is released, and what it writes once packing has started may be missing from the archive.
 
 `status.txt` starts with one line such as `DONE 2026-11-10T08:12:40Z done marker found, exit code 0`. It is uploaded
 after `results.tgz`. If something is wrong with the results, an `INCOMPLETE:` line follows for each problem: a
@@ -116,8 +117,8 @@ job is still writing at `CAP`), or a `DONE` job without a failing exit code left
 guard keeps the VM for `--fallback-wait-min` minutes (default 45) so you can still `colab download` from it (the
 archive is `/content/autostop/results.tgz`), then releases it anyway. After a crash, `STUCK` or `CAP`, a missing path
 is reported but does not keep the VM. If no upload URLs are configured at all, it releases right away. If the release
-request fails, the guard tries Colab's own `runtime.unassign()` once and keeps retrying the request every minute for
-30 minutes before giving up.
+request fails, the guard tries Colab's own `runtime.unassign()` once and then repeats the request
+every minute, 30 requests in all, before giving up.
 
 Every check runs under a time limit of 60 s, separately for `nvidia-smi` and for each path you name (watched paths,
 results, done markers, the pid file, the upload URL files), and packing under one of an hour. So a wedged GPU or a hung
@@ -182,7 +183,7 @@ pip install .
    colab-autostop fetch --session train1 --dest ./pulled --wait   # poll until the run has ended
    ```
 
-   Exit code: 0 for `DONE` with exit code 0 and nothing reported missing, 4 for `DONE` with a non-zero exit code,
+   Exit code: 0 for `DONE` with exit code 0 (or none known) and nothing reported missing, 4 for `DONE` with a non-zero exit code,
    3 for `STUCK` or `CAP`, 5 when the results are not complete (an `INCOMPLETE:` line in the status), 2 while the run
    has not ended (also for a mistyped command line), 1 on errors. When several apply, a missing archive comes first
    (5, or 1 if the status does not say why), then 3, then 4, then 5. Once there is a status, `fetch` prints it. A
@@ -192,6 +193,9 @@ pip install .
    (`--max-wait-min`). If the computer sleeps past that moment, `fetch` does not look again when it wakes up, so run it
    once more. Once there is a status, the download of the archive may take longer than that.
    `fetch --key <prefix>` works on a machine that has no launch record.
+   Fetching a later run with the same session name into the same `--dest` replaces the files there; the earlier one stays in the bucket under its
+   own prefix. If a run must be over but there is still no status, check `colab sessions` and try the archive itself:
+   `colab-autostop presign get <prefix>/results.tgz`.
 
 If your `colab` CLI is behind a wrapper (another account, another profile), pass it with `--colab` or
 `AUTOSTOP_COLAB`, for example `--colab "powershell -NoProfile -File C:\path\colab_b.ps1"`. It has to pass the output of
@@ -286,13 +290,13 @@ in the guard folder.
   hours. The job runs detached, so no notebook cell is active, and the Colab CLI's documentation says that a session
   lasts until it is stopped or Colab reclaims it for inactivity. If Colab reclaims the VM before the run ends, the
   guard dies with it and nothing is uploaded. For long jobs, have the job save checkpoints somewhere else as it goes.
-- **The guard starts last.** Until the launcher prints `AUTOSTOP ARMED`, nothing on the VM would release it (see "How
+- **The guard starts last.** Until the launcher prints `AUTOSTOP ARMED`, you cannot count on the VM to release itself (see "How
   it works"). A guard killed with SIGKILL, for example when the VM runs out of memory, is not restarted either.
 - **Release uses an undocumented endpoint.** The guard POSTs to `http://$TBE_RUNTIME_ADDR/unassign`, the same
   request `google.colab.runtime.unassign()` sends. It is an internal Colab interface with no public documentation
-  and may change or disappear. If it fails, the guard logs it, tries `runtime.unassign()` once, then retries every
-  minute for 30 minutes before it exits; the results are still uploaded, but the VM keeps billing until Colab reclaims
-  it or you stop it. Keep a backstop of your own (for example a scheduled `colab stop` at cap plus a grace period) for
+  and may change or disappear. If it fails, the guard logs it, tries `runtime.unassign()` once, then repeats the
+  request every minute, 30 requests in all, before it exits. The upload is a separate step before that, but the VM keeps billing until
+  Colab reclaims it or you stop it. Keep a backstop of your own (for example a scheduled `colab stop` at cap plus a grace period) for
   anything expensive.
 - **Silence looks like a hang.** Progress means "some file under the watched paths was written, or the GPU or the
   CPU is busy". A job that only waits (for a remote API, for a slow download into an unwatched path) and writes
@@ -306,8 +310,8 @@ in the guard folder.
   a new session (`setsid`, `start_new_session=True`) is not counted.
 - **Busy is not the same as healthy.** A process spinning the GPU or a CPU core in a deadlock, or printing the same
   error forever, is not `STUCK`; only `CAP` ends it. Always set a cap you can afford.
-- Results go up in one PUT request. S3 and R2 limit a single PUT to 5 GiB; keep large checkpoints elsewhere or
-  split them.
+- All results go up as one archive in one PUT request, and S3 and R2 limit that to 5 GiB. Have the job save large
+  checkpoints elsewhere.
 - `colab upload` sends a whole file in one request; for large inputs, download them on the VM instead.
 - Paths in lists are space separated, so paths containing spaces are not supported. Wildcards (`*`, `?`, `[`) are refused:
   give the folder. So are paths with `//`, `/./` or `/../` in them: write the plain path.
