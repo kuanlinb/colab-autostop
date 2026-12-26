@@ -34,7 +34,8 @@
 #   AUTOSTOP_CPU_BUSY_PCT     CPU used by the job's own processes (its session), in % of one core averaged over a
 #                             poll, at or above this counts as progress (default 30; "off" turns it off). Only the
 #                             job counts: an idle Colab VM's own services use 17-29 % of a core with spikes above.
-#   AUTOSTOP_JOB_IS_NEW       1: the job starts after the guard, so all its CPU use counts (the launcher sets this).
+#   AUTOSTOP_JOB_IS_NEW       1: the job starts after the guard, in a session of its own (the launcher sets this): all its
+#                             CPU use counts, and it is paused before its results are packed.
 #                             Without it, what the job used before the guard first saw it does not count.
 #   AUTOSTOP_DONE_FILE        DONE when any of these files exists; if one holds just a number, it is reported as
 #                             the exit code
@@ -149,7 +150,7 @@ look() {  # look <path>: prints what it is (missing, file, link to a file or dir
   readlink -f "$1"
 }
 pack() {  # results that exist + the guard log; after a tar failure, whatever is in the archive is still sent
-  local p kind real rc what=() skip=(--exclude="$DIR" --exclude="$REAL_DIR")
+  local p kind real rc err what=() skip=(--exclude="$DIR" --exclude="$REAL_DIR")
   # Never pack the guard dir itself (upload URLs, the archive being written); guard.log goes in at the top level.
   for p in $RESULTS; do
     [ "$p" = / ] || p=${p%/}
@@ -169,25 +170,32 @@ pack() {  # results that exist + the guard log; after a tar failure, whatever is
     ! below "$REAL_DIR" "$real" || skip+=(--exclude="$p${REAL_DIR#"${real%/}"}")
   done
   # Write through stdout: GNU tar reads "C:/x" in -f as a remote host, and stdout works with every tar.
-  read -r -t $((10#$PACK_SEC + 20)) rc < <(
-    limit "$PACK_SEC" tar czf - --transform='s,/\./,/,S' "${skip[@]}" ${what[@]+"${what[@]}"} -C "$DIR" guard.log \
-      2>> "$DIR/tar.err" > "$ARCHIVE"
-    echo $?)
+  for ARCHIVE in "$ARCHIVE" "/dev/shm/colab-autostop-results.$$"; do  # in memory when the disk is full
+    rc=; err=
+    [ "$ARCHIVE" = "$DIR/results.tgz" ] || head -c 8192 /dev/zero > "/dev/shm/colab-autostop-status.$$"  # room for it
+    read -r -t $((10#$PACK_SEC + 20)) rc err < <(
+      err=$(exec 2>&1
+        limit "$PACK_SEC" tar czf - --transform='s,/\./,/,S' "${skip[@]}" ${what[@]+"${what[@]}"} -C "$DIR" guard.log \
+          > "$ARCHIVE")
+      rc=$?; err=$(printf %s "$err" | tail -c 2000)
+      echo "$rc ${err//$'\n'/; }")
+    [[ $err == *"No space left"* ]] || break
+  done
   # Exit code 1 counts too: a file that changed while tar read it may be useless.
   if [ "$rc" != 0 ] || [ ! -s "$ARCHIVE" ]; then
     if [ -n "$rc" ]; then rc="tar exit code $rc"; else rc="tar did not end"; fi
-    keep=1; notes+=("the archive is damaged or not complete: $rc, $(tail -n 1 "$DIR/tar.err" 2>/dev/null)")
+    keep=1; notes+=("the archive is damaged or not complete: $rc, ${err##*; }")
     say "${notes[-1]}"
   fi
-  [ -s "$ARCHIVE" ] || limit 600 tar czf - -C "$DIR" guard.log 2>> "$DIR/tar.err" > "$ARCHIVE"
+  [ -s "$ARCHIVE" ] || limit 600 tar czf - -C "$DIR" guard.log 2> /dev/null > "$ARCHIVE"
 }
 
 put_status() {  # put_status <first line>; on a full disk the file goes to memory instead
   local f=$STATUS text n
   text=$(
     echo "$1"
-    for n in ${notes[@]+"${notes[@]}"}; do echo "INCOMPLETE: $n"; done
-    [ "$keep" = 0 ] || echo "VM kept until about $(date -u -d "+$FALLBACK_SEC seconds" +%FT%TZ) for a manual download"
+    for n in ${notes[@]+"${notes[@]}"} ${unsent:+"$unsent"}; do echo "INCOMPLETE: $n"; done
+    [ "$keep$unsent" = 0 ] || echo "VM kept until about $(date -u -d "+$((end - SECONDS)) seconds" +%FT%TZ) for a manual download"
   )
   if ! { echo "$text" > "$f"; } 2>/dev/null; then
     f=/dev/shm/colab-autostop-status.$$
@@ -196,17 +204,24 @@ put_status() {  # put_status <first line>; on a full disk the file goes to memor
   put "$f" "$status_url"
 }
 
-hold() {  # hold <seconds>; a stray signal that kills the sleep does not end the wait
-  local end=$((SECONDS + 10#$1))
-  while [ "$SECONDS" -lt "$end" ]; do sleep $((end - SECONDS)); done
+upload() {  # upload <first status line>: the archive once, then the status, so that fetch never waits for a finished run
+  unsent=
+  [ "$sent" = 1 ] || put "$ARCHIVE" "$results_url" && sent=1 || unsent="results not uploaded: no URL, or every try failed"
+  [ -z "$first" ] || end=$((SECONDS + 10#$FALLBACK_SEC))  # not earlier: the first upload can take hours
+  put_status "$1" && [ -z "$unsent" ]
 }
 
 finish() {  # finish <STATE> <reason>; never returns
-  local state=$1 reason=$2 code job_code=0 line why="results incomplete" url results_url status_url
+  local state=$1 reason=$2 code job_code=0 line sid end sent=0 first=1 unsent url results_url status_url
   exit_code
   if [ -n "$code" ]; then reason="$reason, exit code $code"; job_code=$code; fi
   say "$state: $reason"
   line="$state $(date -u +%FT%TZ) $reason"
+  # The run is over: nothing may change under tar. A stopped process, unlike a killed one, leaves its files as they are.
+  # Only a job of the launcher, which gets a session of its own: another job.pid could be that of this guard's session.
+  if [ "${AUTOSTOP_JOB_IS_NEW:-}" = 1 ] && read -r -t "$PROBE_SEC" sid _ < <(job_ticks) && [ "$sid" -gt 1 ]; then
+    pkill -STOP -s "$sid" && sleep 1
+  fi
   pack
   url_in "$PUT_RESULTS"; results_url=$url
   url_in "$PUT_STATUS"; status_url=$url
@@ -215,21 +230,21 @@ finish() {  # finish <STATE> <reason>; never returns
   # succeeded without leaving its results points to a wrong path, and the results may still be on the disk.
   [ "$missing" = 1 ] && [ "$state" = DONE ] && [ "$job_code" = 0 ] && keep=1
   if [ ! -s "$ARCHIVE" ]; then
-    keep=1; notes+=("results not uploaded: the archive could not be built")
-    say "$state: could not build the archive (see tar.err); not uploading an empty one"
-  elif ! put "$ARCHIVE" "$results_url"; then
-    keep=1; why="upload failed"; notes+=("results not uploaded: no URL, or every try failed")
+    keep=1; sent=1; notes+=("results not uploaded: the archive could not be built")
+    say "$state: could not build the archive; not uploading an empty one"
   fi
-  # The status goes up last, and also when the results did not, so that fetch never waits for a run that is over.
-  if ! put_status "$line"; then
-    keep=1; why="upload failed"
-  elif [ "$keep" = 0 ]; then
-    say "$state: results and status uploaded"
-    release "$state, uploaded"
-  fi
-  say "$state: $why; keeping the VM $FALLBACK_SEC s for a manual download, then releasing"
-  hold "$FALLBACK_SEC"
-  release "$state, $why"
+  until upload "$line"; do
+    [ -z "$first" ] || end=$((SECONDS + 10#$FALLBACK_SEC))
+    first=; RETRIES=1  # from now on this loop does the retrying, and a try that stalls cannot run far past the end
+    [ "$SECONDS" -lt "$end" ] || release "$state, upload failed"
+    say "$state: upload failed; keeping the VM for $((end - SECONDS)) s more and trying again"
+    sleep "$RETRY_SLEEP"
+  done
+  say "$state: results and status uploaded"
+  [ "$keep" = 1 ] || release "$state, uploaded"
+  say "$state: results incomplete; keeping the VM $((end - SECONDS)) s for a manual download, then releasing"
+  while [ "$SECONDS" -lt "$end" ]; do sleep $((end - SECONDS)); done  # a stray signal can kill the sleep
+  release "$state, results incomplete"
 }
 
 is_done() {

@@ -40,7 +40,7 @@ Colab 的機器只要還掛著就會一直扣運算單元。官方 `colab` CLI �
 
 ### 實機測試
 
-這些測試是 2026-11-10 用當天的 0.1.0 版做的。守衛和 launcher 在 2026 年 12 月改過，之後還沒有重做實機測試，新的程式只跑過離線測試，也還沒有搭配它現在需要的 CLI 0.8.1 實際跑過。
+這些測試是 2026-11-10 用 0.1.0 版做的。0.2.0 版改過守衛和 launcher，還沒有在 Colab 上實際跑過，只跑過離線測試，以及用真的 CLI 0.8.1 搭配模擬的 Colab。
 
 測試環境（Colab CPU 機器和一台 G4 GPU 機器、Cloudflare R2、`colab` CLI 0.7.5；每台測試機都自己釋放了，之後 `colab sessions` 是空的；啟動一次大約 30 秒）：
 
@@ -64,13 +64,13 @@ STUCK 這項在第一版是失敗的，因為當時看的是整台 VM 的 CPU：
 | `STUCK` | 連續 `--idle-min` 分鐘（預設 20）都沒有進度：監看路徑和結果路徑底下沒有檔案被寫入（忽略的資料夾不算）、GPU 使用率一直低於 5 %、工作自己的行程用的 CPU 一直低於一顆核心的 30 % | 目前有的東西，同一個壓縮檔 |
 | `CAP` | 守衛啟動後滿 `--cap-min` 分鐘（預設 720），不管工作在做什麼 | 目前有的東西 |
 
-**到了上限會開始收尾，但那不是總共扣多少點的上限。** 不管是哪一種結束狀態，守衛打包（最多 1 小時）和上傳結果的時候，VM 都還開著。上傳如果停滯（連續 5 分鐘低於 10 kB/s）就會放棄，但很慢卻一直有在動的上傳，每次最久可以到 12 小時，兩個檔案各試 5 次。保留給你手動下載的時間（見下文）和重送釋放請求的時間，也要另外加上去。守衛不會在上限時停掉工作：工作可能會一直跑到 VM 釋放為止，開始打包之後才寫的東西不一定在壓縮檔裡。
+**到了上限會開始收尾，但那不是總共扣多少點的上限。** 不管是哪一種結束狀態，守衛打包（最多 1 小時，磁碟滿了最多 2 小時）和上傳結果的時候，VM 都還開著。上傳如果停滯（連續 5 分鐘低於 10 kB/s）就會放棄，但很慢卻一直有在動的上傳，每次最久可以到 12 小時，兩個檔案各試 5 次。保留給你手動下載的時間（見下文）和重送釋放請求的時間，也要另外加上去。用 `launch` 啟動的工作，守衛打包前會先暫停它（SIGSTOP），免得檔案邊打包邊變動；工作自己另開 session 的程式不會被暫停。那一刻正在寫的檔案只會送出寫好的部分，而且不會有警告，所以 checkpoint 請先用暫時的檔名寫完再改名。
 
 `status.txt` 的第一行是像 `DONE 2026-11-10T08:12:40Z done marker found, exit code 0` 這樣的內容，在 `results.tgz` 之後才上傳。如果結果有問題，後面每個問題各有一行 `INCOMPLETE:`：`--results` 指定的路徑不存在或沒有回應、`tar` 失敗（打包到一半的檔案還是會上傳）、`tar` 讀取時檔案還在變動，或壓縮檔做不出來、傳不上去。沒有這種行，就代表 `tar` 成功而且上傳已被接受。壓縮檔裡的結果路徑和 VM 上一樣（`content/out/...`），另外放一份守衛自己的 log，檔名是 `guard.log`，每 10 次檢查會記一行各項進度訊號的讀數。結果路徑如果是指向資料夾的符號連結，會把資料夾的內容一起打包；更深層的符號連結則維持連結的樣子。守衛資料夾本身（裡面有上傳網址）永遠不會被打包，所以放在裡面的 `--results` 路徑會直接被拒絕，就算它是指向外面的連結也一樣。
 
 工作的輸出寫在 `/content/autostop-job.log`，這個檔一定在監看範圍內，所以有在印東西的工作就算活著。launcher 會設 `PYTHONUNBUFFERED=1`，讓 Python 的輸出一印出來就寫進 log。
 
-如果上傳連續失敗 5 次、`tar` 失敗（打包時檔案還在變動也算，碰到 `CAP` 時工作還在寫檔就很可能這樣），或 `DONE` 的工作沒有回報失敗的結束碼、卻有 `--results` 路徑不存在，守衛會把 VM 留 `--fallback-wait-min` 分鐘（預設 45），讓你還能用 `colab download` 把東西拿回來（壓縮檔在 `/content/autostop/results.tgz`），時間到一樣釋放。如果工作是當掉、`STUCK` 或 `CAP`，缺少的路徑只會回報，不會為此多留 VM。如果根本沒設定上傳網址，就直接釋放。如果釋放請求失敗，守衛會先試一次 Colab 自己的 `runtime.unassign()`，然後每隔一分鐘重送一次，總共送 30 次，都失敗才放棄。
+如果上傳連續失敗 5 次，守衛會把 VM 留 `--fallback-wait-min` 分鐘（預設 45），這段時間繼續重試。壓縮檔傳上去之前，狀態會寫 `INCOMPLETE`，所以請晚一點再跑一次 `fetch`。如果 `tar` 失敗（打包時檔案還在變動也算），或 `DONE` 的工作沒有回報失敗的結束碼、卻有 `--results` 路徑不存在，也會留同樣的時間，讓你還能用 `colab download` 把東西拿回來（壓縮檔在 `/content/autostop/results.tgz`，磁碟滿了就在 `/dev/shm`）。時間到一樣釋放。如果工作是當掉、`STUCK` 或 `CAP`，缺少的路徑只會回報，不會為此多留 VM。如果根本沒設定上傳網址，就直接釋放。如果釋放請求失敗，守衛會先試一次 Colab 自己的 `runtime.unassign()`，然後每隔一分鐘重送一次，總共送 30 次，都失敗才放棄。
 
 每項檢查都有 60 秒的時間上限，`nvidia-smi` 和你指定的每個路徑（監看路徑、結果、完成標記、pid 檔、上傳網址檔）各算各的；打包的上限是一小時。所以 GPU 卡死或網路磁碟沒回應，不會讓守衛停住，但沒有回應的路徑每被檢查一次，最多就要多等一分鐘，時間上限也會跟著延後。這段等待不會被當成閒置：只要工作一直寫到有回應的路徑，就不會因此被判成 `STUCK`。GPU 每一輪只讀一次，所以只讓 GPU 忙、完全不寫檔的工作，被看到的次數會變少。寫在沒有回應的路徑上的檔案和完成標記，守衛看不到；放在那裡的結果路徑會回報成 `INCOMPLETE`。如果沒有回應的磁碟掛在某個監看資料夾裡面，同一個資料夾其他地方的寫入也可能看不到，所以心跳檔請另外用一個 `--watch` 指定。守衛會切換到 `/` 執行，所以就算你是從這種磁碟上的資料夾啟動它，也沒有影響。守衛自己的資料夾（`--box-dir`）一定要放在 VM 本機的磁碟上，因為存取它沒有時間上限。
 
@@ -78,11 +78,18 @@ STUCK 這項在第一版是失敗的，因為當時看的是整台 VM 的 CPU：
 
 ## 安裝
 
-需要 Python 3.8 以上，沒有其他相依套件。另外要裝好官方的 [Colab CLI](https://pypi.org/project/google-colab-cli/) 0.8.1 以上並登入。`launch` 會用 `colab version` 檢查版本，太舊就拒絕，因為舊版不能用端點來關 VM。這個 CLI 的 README 寫明只支援 Linux 和 macOS，所以在 Windows 上請用 WSL，或用 `--colab` 指定你自己的包裝程式。
+支援 Linux、macOS，以及把兩個工具都裝在 WSL 裡的 Windows。需要官方的 [Colab CLI](https://pypi.org/project/google-colab-cli/) 0.8.1 以上（太舊的 `launch` 會拒絕，因為舊版不能用端點來關 VM），而它需要 Python 3.12 以上。用 [uv](https://docs.astral.sh/uv/) 安裝，會順便準備好合適的 Python：
 
 ```bash
-pip install git+https://github.com/kuanlinb/colab-autostop.git
+uv tool install --python 3.12 google-colab-cli    # WSL 或伺服器：加上 --with keyrings.alt，見下方
+uv tool install git+https://github.com/kuanlinb/colab-autostop.git
+colab sessions   # 登入
+colab sessions   # 這次不該再要求登入
 ```
+
+CLI 把登入資料存在系統的金鑰圈。WSL 和大多數伺服器沒有金鑰圈，CLI 就會每次都要求登入，`launch` 也就不能用。加裝 `keyrings.alt` 會改存在檔案裡，但**沒有加密**。另一個做法是照 CLI 的 README 用 gcloud 登入，再加上 `--colab "colab --auth adc"`。
+
+這個工具本身沒有相依套件，Python 3.8 以上就能跑，只用 `fetch` 和 `presign` 的話這樣就夠了：`pip install git+https://github.com/kuanlinb/colab-autostop.git`。
 
 如果也想跑測試，就先 clone 下來再裝：
 
@@ -122,7 +129,7 @@ pip install .
 
    結束碼：`DONE`、工作結束碼是 0（或不知道結束碼）而且沒有回報缺東西時回傳 0，`DONE` 但工作結束碼不是 0 時回傳 4，`STUCK` 或 `CAP` 是 3，結果不完整（狀態裡有 `INCOMPLETE:` 行）是 5，還沒結束是 2（指令打錯也是 2），出錯是 1。同時符合好幾種時，先看有沒有壓縮檔（沒有就是 5，如果狀態沒寫原因則是 1），再依序是 3、4、5。只要已經有狀態，`fetch` 就會印出來。下載到的檔案如果是空的或被截斷，就算出錯；壓縮檔損壞，或結尾不是守衛的 log，也算出錯（狀態寫著 `INCOMPLETE` 時不檢查這一項）。出錯時，之前抓下來的壓縮檔會保持原樣。`--wait` 遇到網路或伺服器錯誤會重試，等工作結束最多等 24 小時（`--max-wait-min`）。如果電腦睡過了這個時間，醒來後 `fetch` 不會再查，請自己再執行一次。已經有狀態之後，下載壓縮檔的時間可以超過這個上限。在沒有啟動紀錄的電腦上，可以改用 `fetch --key <前綴>`。之後用同一個 session 名稱再跑一次，並抓到同一個 `--dest`，裡面的檔案會被新的取代，舊的那次還在 bucket 裡自己的前綴底下。如果工作應該早就結束，卻一直沒有狀態，請先看 `colab sessions`，再直接拿壓縮檔試試：`colab-autostop presign get <前綴>/results.tgz`。
 
-如果你的 `colab` CLI 包在另一支程式裡（例如切換帳號用的腳本），用 `--colab` 或 `AUTOSTOP_COLAB` 指定，例如 `--colab "powershell -NoProfile -File C:\path\colab_b.ps1"`。它必須把 `colab version` 和 `colab sessions` 的輸出照樣傳出來，而且不能在 session 清單裡加上自己的內容，例如開頭的提示文字。每行前後多了空白，或 CLI 自己印的訊息（更新通知、清掉舊 session、鑰匙圈）都沒關係。只要有其他任何一行，整份清單就當成讀不出來，因為那可能是某台 VM 的資料壞掉後剩下的部分：這時 `launch` 會顯示那一行，而且不會開機器；如果已經執行過 `colab new`，就不會上傳任何東西，並對那台 VM 提出警告。如果你有 session 的名稱含有 `[` 或 `]`、CLI 的公告看起來像清單裡某一行的一部分，或以後的 CLI 版本改了清單格式，也會這樣處理。
+如果你的 `colab` CLI 包在另一支程式裡（例如切換帳號用的腳本），用 `--colab` 或 `AUTOSTOP_COLAB` 指定，例如 `--colab "powershell -NoProfile -File C:\path\colab_b.ps1"`。它拿到的是執行 `launch` 那台電腦上的路徑，所以在 Windows 上用 `--colab "wsl colab"` 沒辦法上傳。它必須把 `colab version` 和 `colab sessions` 的輸出照樣傳出來，而且不能在 session 清單裡加上自己的內容，例如開頭的提示文字。每行前後多了空白，或 CLI 自己印的訊息（更新通知、清掉舊 session、鑰匙圈）都沒關係。只要有其他任何一行，整份清單就當成讀不出來，因為那可能是某台 VM 的資料壞掉後剩下的部分：這時 `launch` 會顯示那一行，而且不會開機器；如果已經執行過 `colab new`，就不會上傳任何東西，並對那台 VM 提出警告。如果你有 session 的名稱含有 `[` 或 `]`、CLI 的公告看起來像清單裡某一行的一部分，或以後的 CLI 版本改了清單格式，也會這樣處理。
 
 在原生 Windows 上，Git Bash 會先把 `/content/out` 這類參數改寫成 `C:/Program Files/Git/content/out` 才交給 Python。請在 PowerShell 或 cmd 執行 launcher，或在 Git Bash 設 `MSYS_NO_PATHCONV=1`。launcher 會拒絕不是 `/` 開頭的 VM 路徑，所以遇到這種情況會直接報錯，不會默默打包到空的東西。
 
@@ -193,7 +200,7 @@ subprocess.Popen(["bash", "/content/box_guard.sh"], env=env, start_new_session=T
 - **CPU 只算工作自己的行程**，也就是 launcher 啟動工作時開的那個 session 裡的所有行程。第一版看的是整台 VM 的 CPU，結果死掉的工作永遠不會被判成 `STUCK`：一台閒著的 Colab CPU 機器，光 Colab 自己的服務就用掉一顆核心的 17% 到 29%，每兩三分鐘還會衝過 30%。工作自己另開新 session 的背景程式（`setsid`、`start_new_session=True`）不會算進去。
 - **在忙不代表正常。** 死結但 GPU 或 CPU 一直在轉的程式，或不斷印同一個錯誤的程式，都不會被判成 `STUCK`，只有 `CAP` 能結束它。所以一定要設一個你付得起的上限。
 - 全部結果打包成一個檔案、用一個 PUT 請求上傳，而 S3 和 R2 單次 PUT 最多 5 GiB；很大的存檔點請讓工作另外存到別的地方。
-- `colab upload` 會把整個檔案放在一個請求裡送出；大的輸入檔請改成在 VM 上下載。
+- `--upload` 只適合小檔案。CLI 0.8.1 傳一個檔案超過 30 秒就會放棄，在 10 Mbit/s 的網路上大約是 28 MB，調 `--upload-timeout` 也沒有用。大的輸入檔請經過 bucket：先跑 `curl -T data.tgz "$(colab-autostop presign put inputs/data.tgz)"`，再讓工作跑 `curl -fo data.tgz "<colab-autostop presign get inputs/data.tgz 印出的網址>"`。
 - 清單類設定用空白分隔，所以不支援含空白的路徑。萬用字元（`*`、`?`、`[`）會被拒絕，請直接給資料夾。含有 `//`、`/./` 或 `/../` 的路徑也會被拒絕，請寫最單純的路徑。
 - 簽名帶有時間戳記，負責簽名的那台電腦時間要大致正確。
 - `tar` 會把壓縮檔寫在 VM 的磁碟上，所以需要大約等於壓縮後結果大小的空間。
@@ -205,7 +212,7 @@ subprocess.Popen(["bash", "/content/box_guard.sh"], env=env, start_new_session=T
 | | colab-autostop | 筆記本最後一格呼叫 `runtime.unassign()`，結果存 Drive | SkyPilot autostop | `colab run` |
 |---|---|---|---|---|
 | 工作結束後關機 | 會 | 會，前提是最後一格有跑到 | 會 | 會 |
-| 工作卡住時關機 | 會，看進度判斷（`STUCK`）加硬上限 | 不會：最後一格永遠跑不到 | 只有硬上限（`wait_for: none`）；卡住但還在跑的工作算忙碌 | 不會 |
+| 工作卡住時關機 | 會，看進度判斷（`STUCK`）加硬上限 | 不會：最後一格永遠跑不到 | 只有硬上限（`wait_for: none`）；卡住但還在跑的工作算忙碌 | 30 秒沒有輸出就會（`--timeout`），總時間沒有上限 |
 | 你的電腦關機也有效 | 是 | 是 | 是 | 否：靠本機的 CLI 行程推動 |
 | 把結果送出 VM | 物件儲存空間，預先簽好的網址，VM 上沒有金鑰 | 掛載 Drive，需要在 session 裡互動式登入 Google | 它自己的儲存掛載 | 要自己複製 |
 | 能用在 Colab | 能 | 能 | 不能，Colab 不在它支援的雲端裡 | 能 |

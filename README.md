@@ -64,9 +64,8 @@ that this window stays short.
 
 ### Live runs
 
-These runs were made on 2026-11-10 with version 0.1.0 as it was that day. The guard and the launcher were changed in
-December 2026, and the live runs have not been repeated since; the newer code has only been through the offline tests,
-and has not run with the real CLI 0.8.1 that it now needs.
+These runs were made on 2026-11-10 with version 0.1.0. Version 0.2.0 changed the guard and the launcher and has not run
+on Colab yet: only the offline tests, and the real CLI 0.8.1 against a simulated Colab.
 
 Setup (Colab CPU runtimes and one G4 GPU runtime, Cloudflare R2, `colab` CLI 0.7.5; every test VM released
 itself and `colab sessions` was empty afterwards; launching took about 30 s):
@@ -94,10 +93,12 @@ vector and format rules.
 | `CAP` | `--cap-min` minutes (default 720) since the guard started, whatever the job is doing | whatever exists so far |
 
 **The cap ends the run, not the whole bill.** After any end state the VM stays up while the guard packs (at most 1
-hour) and uploads the results. An upload that stalls (under 10 kB/s for 5 minutes) is given up, but a slow one that
-keeps moving may take up to 12 hours per try, with 5 tries for each of the two files. The wait for a manual download
-(see below) and the retries of the release request come on top. The guard does not stop the job at the cap: it may run on
-until the VM is released, and what it writes once packing has started may be missing from the archive.
+hour, 2 when the disk is full) and uploads the results. An upload that stalls (under 10 kB/s for 5 minutes) is given
+up, but a slow one that keeps moving may take up to 12 hours per try, with 5 tries for each of the two files. The wait
+for a manual download (see below) and the retries of the release request come on top. With `launch`, the guard pauses
+the job (SIGSTOP) before it packs, so that no file changes in the archive; processes that the job started in a session
+of their own go on. A file that the job is writing at that moment is sent half-written, without a warning: write
+checkpoints under a temporary name and rename them.
 
 `status.txt` starts with one line such as `DONE 2026-11-10T08:12:40Z done marker found, exit code 0`. It is uploaded
 after `results.tgz`. If something is wrong with the results, an `INCOMPLETE:` line follows for each problem: a
@@ -112,10 +113,11 @@ it is a link that leads out of it.
 The job's output goes to `/content/autostop-job.log`, which is always watched, so a job that prints counts as alive.
 The launcher sets `PYTHONUNBUFFERED=1` so Python output reaches that log as it is printed.
 
-If the upload fails 5 times, or `tar` failed (also when a file changed while it was packed, which is likely when a
-job is still writing at `CAP`), or a `DONE` job without a failing exit code left a `--results` path missing, the
-guard keeps the VM for `--fallback-wait-min` minutes (default 45) so you can still `colab download` from it (the
-archive is `/content/autostop/results.tgz`), then releases it anyway. After a crash, `STUCK` or `CAP`, a missing path
+If the upload fails 5 times, the guard keeps the VM for `--fallback-wait-min` minutes (default 45) and goes on trying.
+Until the archive is up, the status says `INCOMPLETE`, so run `fetch` again later. If `tar` failed (also when a file
+changed while it was packed), or a `DONE` job without a failing exit code left a `--results` path missing, it keeps the
+VM for the same time, so you can still `colab download` from it (the archive is `/content/autostop/results.tgz`, or in
+`/dev/shm` when the disk is full). Then it releases the VM anyway. After a crash, `STUCK` or `CAP`, a missing path
 is reported but does not keep the VM. If no upload URLs are configured at all, it releases right away. If the release
 request fails, the guard tries Colab's own `runtime.unassign()` once and then repeats the request
 every minute, 30 requests in all, before giving up.
@@ -136,14 +138,24 @@ run `kill -9 $(cat /content/autostop/guard.pid)` on the VM; after that, nothing 
 
 ## Install
 
-Python 3.8+, no dependencies. You also need the official [Colab CLI](https://pypi.org/project/google-colab-cli/),
-version 0.8.1 or newer, logged in. `launch` checks the version with `colab version` and refuses older ones, because they
-cannot stop a VM by its endpoint. The CLI's README says it supports Linux and macOS only, so on Windows use WSL, or give your own wrapper with
-`--colab`.
+Linux, macOS, or Windows with both tools inside WSL. You need the official
+[Colab CLI](https://pypi.org/project/google-colab-cli/) 0.8.1 or newer (`launch` refuses older ones, because they cannot
+stop a VM by its endpoint), and that needs Python 3.12 or newer. With [uv](https://docs.astral.sh/uv/), which brings a
+suitable Python along:
 
 ```bash
-pip install git+https://github.com/kuanlinb/colab-autostop.git
+uv tool install --python 3.12 google-colab-cli    # WSL or a server: add --with keyrings.alt, see below
+uv tool install git+https://github.com/kuanlinb/colab-autostop.git
+colab sessions   # logs you in
+colab sessions   # must not ask again
 ```
+
+The CLI keeps its login in the system's keyring. WSL and most servers have none; the CLI then asks at every call, and
+`launch` cannot use it. With `keyrings.alt` the login is kept in a file instead, **unencrypted**. The alternative is to
+log in with gcloud, as the CLI's README describes under `--auth`, and give `--colab "colab --auth adc"`.
+
+This tool alone has no dependencies and runs on Python 3.8+, which is enough for `fetch` and `presign`:
+`pip install git+https://github.com/kuanlinb/colab-autostop.git`.
 
 Or from a clone, to run the tests too:
 
@@ -198,7 +210,8 @@ pip install .
    `colab-autostop presign get <prefix>/results.tgz`.
 
 If your `colab` CLI is behind a wrapper (another account, another profile), pass it with `--colab` or
-`AUTOSTOP_COLAB`, for example `--colab "powershell -NoProfile -File C:\path\colab_b.ps1"`. It has to pass the output of
+`AUTOSTOP_COLAB`, for example `--colab "powershell -NoProfile -File C:\path\colab_b.ps1"`. It gets local paths of the computer that
+`launch` runs on, so `--colab "wsl colab"` on Windows cannot upload anything. It has to pass the output of
 `colab version` and `colab sessions` through and may not add a line of its own, such as a banner, to the list of
 sessions. Extra spaces around the lines and the CLI's own messages (updates, old sessions, keyring) do no harm. Any
 other line makes the list unreadable, because it could be a damaged row that hides a VM: `launch` then shows that line
@@ -312,7 +325,10 @@ in the guard folder.
   error forever, is not `STUCK`; only `CAP` ends it. Always set a cap you can afford.
 - All results go up as one archive in one PUT request, and S3 and R2 limit that to 5 GiB. Have the job save large
   checkpoints elsewhere.
-- `colab upload` sends a whole file in one request; for large inputs, download them on the VM instead.
+- `--upload` is for small files. CLI 0.8.1 gives up when sending one takes more than 30 s, which is about 28 MB at
+  10 Mbit/s, and `--upload-timeout` does not change that. Send large inputs through your bucket:
+  `curl -T data.tgz "$(colab-autostop presign put inputs/data.tgz)"`, and in the job
+  `curl -fo data.tgz "<the URL that colab-autostop presign get inputs/data.tgz prints>"`.
 - Paths in lists are space separated, so paths containing spaces are not supported. Wildcards (`*`, `?`, `[`) are refused:
   give the folder. So are paths with `//`, `/./` or `/../` in them: write the plain path.
 - Signatures carry a timestamp, so the clock of the machine that signs must be roughly right.
@@ -326,7 +342,7 @@ in the guard folder.
 | | colab-autostop | `runtime.unassign()` at the end of a notebook, results to Drive | SkyPilot autostop | `colab run` |
 |---|---|---|---|---|
 | Ends the VM after the job | yes | yes, if the last cell runs | yes | yes |
-| Ends a hung or stuck job | yes, progress-based (`STUCK`) and a hard cap | no: the last cell never runs | hard limit only (`wait_for: none`); a hung running job counts as busy | no |
+| Ends a hung or stuck job | yes, progress-based (`STUCK`) and a hard cap | no: the last cell never runs | hard limit only (`wait_for: none`); a hung running job counts as busy | after 30 s without output (`--timeout`), no cap on the total time |
 | Works with your computer off | yes | yes | yes | no: the local CLI process drives it |
 | Gets results off the VM | object storage, presigned URLs, no credential on the VM | Drive mount, needs an interactive Google sign-in in the session | its own storage mounts | you copy them yourself |
 | Runs on Colab | yes | yes | no, Colab is not one of its clouds | yes |

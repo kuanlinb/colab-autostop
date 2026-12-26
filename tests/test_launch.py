@@ -60,6 +60,9 @@ class LaunchCase(unittest.TestCase):
         self.env.start()
         self.state = mock.patch.object(cli, "STATE_DIR", os.path.join(self.tmp, "runs"))
         self.state.start()
+        waits = mock.patch.object(cli, "STOP_WAITS", (0,))
+        waits.start()
+        self.addCleanup(waits.stop)
         self.colab = f'"{sys.executable}" "{WRAPPER}"'
 
     def tearDown(self):
@@ -215,7 +218,7 @@ class Launch(LaunchCase):
         self.assertIn(f"stop it with:\n  {self.colab} stop -s m-s-t1", str(code))
 
     CPU = " | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n"
-    OTHER = "[other] m-s-other" + CPU
+    OTHER = "[other] m-s-other" + CPU.strip("\n") + " | Status: IDLE\n"  # a column that a newer CLI may add
     NONE = "[colab] No active sessions found on server.\n"
     BROWSER_VM = "[?] m-s-browser" + CPU  # a notebook open in the browser, not ours
 
@@ -344,6 +347,19 @@ Warning: Keyring 'Login' is locked; waiting on unlock prompt for 5s (use --auth=
             self.assertEqual(f"may still be billing. Check `colab sessions`, and stop it with:\n  {self.colab} stop -s "
                              "m-s-t1" in text, not gone, text)
 
+    def test_stop_is_tried_again_when_the_network_is_back(self):
+        stops = []
+
+        def answer(args):
+            if args[0] == "stop":
+                stops.append(args)
+                return proc.Result(1, "https://x/?colab-runtime-proxy-token=s3cret&a") if len(stops) < 3 else None
+        with mock.patch.object(cli, "STOP_WAITS", (0, 0.01, 0.01, 0.01)), self.patched(answer):
+            code = str(self.launch(FAKE_COLAB_ARMED="0"))
+        self.assertIn("\nstopped t1", code)
+        self.assertNotIn("s3cret", code)
+        self.assertEqual(len(stops), 3)
+
     def test_row_in_a_list_that_failed_is_reported_and_never_stopped(self):
         rows = ["[t1] m-s-A" + self.CPU]  # only in the first list after `new`
 
@@ -420,6 +436,10 @@ Warning: Keyring 'Login' is locked; waiting on unlock prompt for 5s (use --auth=
             code = self.launch(FAKE_COLAB_NEW="slow")
         self.assertIn("interrupted (KeyboardInterrupt", str(code))
         self.assertEqual(assigned, [False], "`new` was left running and rented a VM")
+
+    def test_job_in_the_background_is_refused(self):
+        self.assertIn("--job ends with &", str(self.launch("--job", "nohup python train.py > log 2>&1 & ")))
+        self.assertEqual(self.calls(), [])
 
     def test_bad_session_name_is_refused(self):
         for name in ("../x", "a b", ".x", "colab"):
@@ -626,6 +646,11 @@ class FetchOverHttp(Server, unittest.TestCase):
         with mock.patch.object(cli, "time", mock.Mock(sleep=sleep, time=lambda: now[0])), \
                 mock.patch.object(cli, "download", download):
             return self.fetch("--wait", "--max-wait-min", str(wait / 60), "--poll-sec", str(poll)), asked
+
+    def test_run_long_past_its_cap_is_called_lost(self):
+        self.assertEqual(cli.overdue({}), "")
+        for started, lost in (("20200101T000000Z", True), (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), False)):
+            self.assertEqual("without a report" in cli.overdue({"started": started, "cap_min": 60}), lost)
 
     def test_wait_looks_until_its_end_and_never_past_it(self):
         for case, code, starts in ((dict(wait=3, poll=1), 2, [0, 1, 2, 2.7]),

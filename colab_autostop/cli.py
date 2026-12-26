@@ -36,12 +36,14 @@ GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "box_guard.sh")
 STATE_DIR = os.path.expanduser(os.environ.get("AUTOSTOP_STATE_DIR", "~/.colab-autostop/runs"))
 COLAB_IGNORE = "/content/.config /content/drive /content/sample_data"
 ARMED_MARK = "AUTOSTOP ARMED"
+STOP_WAITS = (0, 15, 30, 60, 120, 240)  # seconds before each try to stop a VM after a failed launch
 
 # All that `colab sessions` (0.8.1) prints when it works: a row for each VM or that there is none, and around that a few
 # lines about updates, old sessions and the keyring. The name in a row is "?" when this CLI does not know the VM: a
 # notebook opened in the browser, or a `colab new` that was killed before the CLI saved the name. A notice is free text
 # from Google, but one that holds a part of a row could hide a VM.
-ROW = re.compile(r"\[([^\[\]]+)\] (\S+)( \| Hardware: \S+ \| Shape: \S+ \| Variant: (?:DEFAULT|GPU|TPU))")
+ROW = re.compile(r"\[([^\[\]]+)\] (\S+)( \| Hardware: \S+ \| Shape: \S+ \| Variant: (?:DEFAULT|GPU|TPU)"
+                 r"(?: \| \w+: [^|\[\]]+)*)")  # a newer CLI may add columns
 NO_VM = "[colab] No active sessions found on server."
 OTHER_LINES = re.compile(
     r"\[colab\] (?:Pruned \d+ stale local session\(s\)\.|"
@@ -129,6 +131,7 @@ class Colab:
             r = proc.run(self.base + list(args), timeout or self.timeout)
         except OSError as e:  # like any other failure: a CLI that vanishes must not keep abort() from its warning
             return proc.Result(127, f"cannot run the colab CLI ({self.cmd}): {e.strerror or e}")
+        r.out = re.sub(r"(token=)[^&\s'\"]+", r"\1...", r.out)  # some errors quote a URL with the VM's token
         if r.timed_out:
             log(f"colab {args[0]} hit its {timeout or self.timeout:g} s limit and was killed")
         return r
@@ -305,6 +308,9 @@ def cmd_launch(a):
     if a.session == "colab":
         sys.exit("--session colab: pick another name, the CLI starts its own messages with [colab]")
     check_numbers(a)
+    if a.job.rstrip().endswith("&") and not a.no_exit_done:
+        sys.exit("--job ends with &, so it would count as finished at once and the VM would be released. Leave out the & "
+                 "(the job runs detached anyway), or use --no-exit-done with a done marker")
     for spec in a.upload:
         if "=" not in spec or not os.path.isfile(spec.split("=", 1)[0]):
             sys.exit(f"--upload needs LOCAL=REMOTE with an existing local file: {spec}")
@@ -329,8 +335,9 @@ def cmd_launch(a):
     # the new run at once. Refuse instead.
     if not colab.refresh():
         sys.exit(f"could not read `colab sessions`, so nothing was rented: {colab.why}\n"
-                 "Check that the colab CLI works and is logged in, and that a wrapper around it does not change the "
-                 "list or print lines of its own.")
+                 "Run `colab sessions` yourself, twice: the first may ask you to log in, the second must not (if it "
+                 "does, see Install in the README). A wrapper around the CLI may not change the list or print lines of "
+                 "its own.")
     known = dict(colab.vms)  # the VMs that are not ours
     if any(a.session in (name, endpoint) for endpoint, (name, _) in known.items()):  # `colab stop` takes both
         sys.exit(f"a session named {a.session} already exists; pick another name or stop it first")
@@ -388,8 +395,18 @@ def cmd_launch(a):
         if mine and a.keep_on_error:
             note = f"\nleft {a.session} running (--keep-on-error); stop it with:\n  {a.colab} stop -s {mine}"
         elif mine:
-            stopped = colab("stop", "-s", mine).ok
-            note = (f"\nstopped {a.session}" if colab.refresh() and stopped and mine not in colab.vms else
+            for wait in STOP_WAITS:  # what broke the launch, such as no network, can also be in the way of the stop
+                if wait:
+                    log(f"{a.session} could not be stopped yet and may still be billing; trying again in {wait} s. "
+                        f"By hand: {a.colab} stop -s {mine}")
+                    time.sleep(wait)
+                stopped = colab("stop", "-s", mine).ok
+                if colab.refresh() and (stopped or wait) and mine not in colab.vms:  # an answer can get lost
+                    stopped = True
+                    break
+            else:
+                stopped = False
+            note = (f"\nstopped {a.session}" if stopped else
                     f"\nWARNING: tried to stop {a.session} but could not confirm it is gone, so it may still be "
                     f"billing. Check `colab sessions`, and stop it with:\n  {a.colab} stop -s {mine}")
         elif readable and not vm["made"]:
@@ -600,6 +617,16 @@ def download_patiently(storage, key, dest, again, whole=False, deadline=None):
             log(f"{e}; trying again now")
 
 
+def overdue(record):
+    """What to add when a run without a status is long past its cap, or nothing."""
+    if "started" not in record or "cap_min" not in record:
+        return ""
+    started = datetime.datetime.strptime(record["started"] + "+0000", "%Y%m%dT%H%M%SZ%z").timestamp()
+    hours = (time.time() - started) / 3600 - record["cap_min"] / 60
+    return "" if hours < 2 else (f". Its cap was {hours:.0f} hours ago: unless a large upload is still running, the VM "
+                                 "should be gone, without a report. Check `colab sessions`")
+
+
 def cmd_fetch(a):
     record = {}
     if a.session:
@@ -644,7 +671,7 @@ def cmd_fetch(a):
             if not (e.cut and answered):
                 raise
         if not again():
-            print("not finished yet at the last look (no status.txt)")
+            print("not finished yet at the last look (no status.txt)" + overdue(record))
             return 2
     with open(status_path, encoding="utf-8") as f:
         status = f.read().strip()
