@@ -297,7 +297,7 @@ class GuardStates(unittest.TestCase):
         self.assertIn("guard not armed", self.guard_log())
         self.assertEqual(self.released(), [])
 
-    JOB_SID = 4242
+    JOB_SID = 999999999  # no real process can have it
 
     def fake_cpu(self, job_pct, others_pct=0, every=0.25, with_pid_file=True, before=0.0):
         """Keep rewriting a fake /proc: the job's session (a leader and a child whose name has spaces and
@@ -472,15 +472,15 @@ class GuardStates(unittest.TestCase):
         self.run_guard(AUTOSTOP_RESULTS=link, PATH=path)
         self.assertIn(f"--exclude={link}/.{self.box}", self.read(self.tmp, "args").splitlines())
 
-    def test_full_disk_still_sends_a_status(self):
+    def test_full_disk_still_sends_everything(self):
         self.job_exits()
         for name in ("results.tgz", "status.txt"):  # every write to /dev/full fails with "no space left"
             os.symlink("/dev/full", os.path.join(self.box, name))
         self.run_guard()
-        os.remove("/dev/shm/colab-autostop-status." + self.read(self.box, "guard.pid").strip())
-        self.assertRegex(self.status(), r"^DONE .*exit code 0\n")
-        self.assertIn("INCOMPLETE: results not uploaded: the archive could not be built", self.status())
-        self.assertFalse(os.path.exists(os.path.join(self.store, "results.tgz")))
+        for name in ("results", "status"):  # they went to memory instead
+            os.remove(f"/dev/shm/colab-autostop-{name}." + self.read(self.box, "guard.pid").strip())
+        self.assertRegex(self.status(), r"^DONE .*exit code 0\n$")
+        self.assertTrue(any(n.endswith("out/metrics.json") for n in self.archive_names()))
         self.assertEqual(len(self.released()), 1)
 
     def test_status_is_sent_when_only_the_results_upload_fails(self):
@@ -489,6 +489,40 @@ class GuardStates(unittest.TestCase):
         self.run_guard()
         self.assertIn("INCOMPLETE: results not uploaded", self.status())
         self.assertIn("releasing VM (DONE, upload failed)", self.guard_log())
+
+    def test_upload_goes_on_when_the_bucket_is_back(self):
+        fail = os.path.join(self.store, "fail_results")
+        self.write(fail, "")
+        self.job_exits()
+        self.start_guard(AUTOSTOP_FALLBACK_WAIT_SEC="40", AUTOSTOP_RETRY_SLEEP_SEC="0.2")
+        self.wait_for("trying again")
+        self.assertIn("INCOMPLETE: results not uploaded", self.status())
+        os.remove(fail)
+        self.wait_for("releasing VM (DONE, uploaded)")
+        self.assertNotIn("INCOMPLETE", self.status())
+        self.assertTrue(self.archive_names())
+
+    def test_job_is_stopped_before_its_results_are_packed(self):
+        job = subprocess.Popen([BASH, "-c", "timeout 99 bash -c 'while :; do head -c 9000000 /dev/urandom > ckpt; done'; :"],
+                               cwd=self.out, start_new_session=True)
+        self.addCleanup(job.wait)
+        self.addCleanup(subprocess.run, ["pkill", "-KILL", "-s", str(job.pid)])  # `timeout` has a group of its own
+        self.write(self.env["AUTOSTOP_JOB_PID_FILE"], f"{job.pid}\n")
+        self.run_to("CAP", AUTOSTOP_PROC_DIR="/proc", AUTOSTOP_JOB_IS_NEW="1")
+        self.assertNotIn("INCOMPLETE", self.status())
+
+    def test_wait_for_a_manual_download_starts_after_the_first_upload(self):
+        self.job_exits()
+        self.write(os.path.join(self.store, "fail_uploads"), "")
+        self.start_guard(AUTOSTOP_FALLBACK_WAIT_SEC="5", AUTOSTOP_RETRY_SLEEP_SEC="4")  # 8 s for the first round
+        self.wait_for("keeping the VM for 5 s more")
+        self.wait_for("releasing VM (DONE, upload failed)")
+
+    def test_guard_is_not_paused_with_a_job_in_its_own_session(self):
+        p = self.start_guard(AUTOSTOP_PROC_DIR="/proc")
+        self.write(self.env["AUTOSTOP_JOB_PID_FILE"], f"{p.pid}\n")
+        self.job_exits()
+        self.wait_for("releasing VM (DONE, uploaded)")
 
     def test_symlinked_results_and_names_with_dots_are_packed_with_their_contents(self):
         disk, odd = os.path.join(self.tmp, "disk"), os.path.join(self.root, "..x.", ".hidden...")
